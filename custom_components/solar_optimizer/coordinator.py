@@ -262,6 +262,7 @@ class SolarOptimizerCoordinator(DataUpdateCoordinator):
                     )
             cycle_states[device.unique_id] = {
                 "is_active": is_active,
+                "current_power": device.current_power,
                 "is_enabled": device.is_enabled,
                 "is_usable": device.is_usable,
                 "is_waiting": device.is_waiting,
@@ -291,6 +292,7 @@ class SolarOptimizerCoordinator(DataUpdateCoordinator):
 
         planned_stops = set(stopped_devices)
         planned_starts = set()
+        planned_power_releases = set()
         for equipment in best_solution:
             device = self.get_device_by_name(equipment["name"])
             if not device:
@@ -304,8 +306,22 @@ class SolarOptimizerCoordinator(DataUpdateCoordinator):
                 planned_stops.add(device.unique_id)
             elif not is_active and (equipment["state"] or should_force_offpeak):
                 planned_starts.add(device.unique_id)
+            elif (
+                is_active
+                and equipment["state"]
+                and not should_force_offpeak
+                and device.can_change_power
+                and device_cycle_state["current_power"] > device.power_min
+                and (equipment.get("requested_power") or 0) <= device.power_min
+            ):
+                # A device lowered down to its power_min is a stop the algorithm could not
+                # command yet (e.g. is_waiting forbids switching it off): it frees a nominal
+                # budget which may be phantom (water heater whose thermostat is open).
+                # Treat it like a stop: no activation may be funded by it in this cycle.
+                # Ordinary modulation above power_min is not affected.
+                planned_power_releases.add(device.unique_id)
 
-        stop_in_cycle = bool(planned_stops)
+        stop_in_cycle = bool(planned_stops) or bool(planned_power_releases)
 
         # Uses the result to turn on or off or change power
         should_log = False
@@ -323,7 +339,7 @@ class SolarOptimizerCoordinator(DataUpdateCoordinator):
                 continue
             if stop_in_cycle and device.unique_id in planned_starts:
                 _LOGGER.info(
-                    "%s - activation postponed because a device is stopped in this cycle",
+                    "%s - activation postponed because a device is stopped or lowered to its power_min in this cycle",
                     device.name,
                 )
                 calculated_data[name_to_unique_id(name)] = device

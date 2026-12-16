@@ -2067,3 +2067,130 @@ async def test_fan_power_device(
                     ),
                 ]
             )
+
+
+async def _create_issue_230_active_variable(hass: HomeAssistant, suffix: str, power_value: str):
+    """Create an active variable device (power entity in W, factor 1) like a solar router."""
+    name = f"Issue 230 router {suffix}"
+    entity_id = f"input_boolean.issue_230_router_{suffix}"
+    power_id = f"input_number.issue_230_router_{suffix}_power"
+    await create_test_input_boolean(hass, entity_id, name)
+    await create_test_input_number(hass, power_id, f"{name} power")
+    hass.states.async_set(entity_id, "on")
+    hass.states.async_set(power_id, power_value)
+    device = await create_managed_device(
+        hass,
+        MockConfigEntry(
+            domain=DOMAIN,
+            title=name,
+            unique_id=f"issue230_router_{suffix}",
+            data={
+                CONF_NAME: name,
+                CONF_DEVICE_TYPE: CONF_POWERED_DEVICE,
+                CONF_ENTITY_ID: entity_id,
+                CONF_POWER_ENTITY_ID: power_id,
+                CONF_POWER_MAX: 2400,
+                CONF_POWER_MIN: 120,
+                CONF_POWER_STEP: 120,
+                CONF_CHECK_USABLE_TEMPLATE: "{{ True }}",
+                CONF_DURATION_MIN: 0,
+                CONF_DURATION_POWER_MIN: 0,
+                CONF_ACTION_MODE: CONF_ACTION_MODE_ACTION,
+                CONF_ACTIVATION_SERVICE: "input_boolean/turn_on",
+                CONF_DEACTIVATION_SERVICE: "input_boolean/turn_off",
+                CONF_CHANGE_POWER_SERVICE: "input_number/set_value",
+            },
+        ),
+        f"issue_230_router_{suffix}",
+    )
+    assert device is not None
+    return device
+
+
+async def test_issue_230_power_decrease_does_not_finance_a_start(
+    hass: HomeAssistant,
+    init_solar_optimizer_central_config,
+    caplog,
+):
+    """A router lowered from 2400 W to its power_min 120 W (still active, e.g. because
+    is_waiting forbids switching it off) must not finance
+    the start of another device in the same cycle: the released nominal power
+    may be phantom (water heater thermostat open, measured ~4 W)."""
+    router = await _create_issue_230_active_variable(hass, "decrease", "2400")
+    clim = await _create_issue_230_fixed_device(hass, "clim", 1200, False)
+    coordinator = SolarOptimizerCoordinator.get_coordinator()
+    _set_issue_230_power_inputs(hass)
+
+    solution = [
+        {"name": router.name, "requested_power": 120, "state": True},
+        {"name": clim.name, "requested_power": 1200, "state": True},
+    ]
+    with caplog.at_level("INFO", logger="custom_components.solar_optimizer.coordinator"), patch.object(
+        coordinator._algo, "recuit_simule", return_value=(solution, 3, 1320)
+    ), patch.object(clim, "activate", new_callable=AsyncMock) as activate_clim, patch.object(
+        router, "change_requested_power", new_callable=AsyncMock
+    ) as change_router:
+        await coordinator._async_update_data()
+
+    # The decrease itself is applied, the start is postponed
+    change_router.assert_awaited_once_with(120)
+    activate_clim.assert_not_awaited()
+    assert "activation postponed" in caplog.text
+
+    # Next cycle: no more release, the start is allowed if the optimizer still wants it
+    hass.states.async_set("input_number.issue_230_router_decrease_power", "120")
+    await hass.async_block_till_done()
+    later_solution = [
+        {"name": router.name, "requested_power": 120, "state": True},
+        {"name": clim.name, "requested_power": 1200, "state": True},
+    ]
+    with patch.object(coordinator._algo, "recuit_simule", return_value=(later_solution, 0, 1320)), patch.object(
+        clim, "activate", new_callable=AsyncMock
+    ) as activate_clim:
+        await coordinator._async_update_data()
+
+    activate_clim.assert_awaited_once()
+
+
+async def test_issue_230_modulation_above_power_min_does_not_block_a_start(
+    hass: HomeAssistant,
+    init_solar_optimizer_central_config,
+):
+    """A decrease that stays above power_min is ordinary modulation: starts stay allowed."""
+    router = await _create_issue_230_active_variable(hass, "modulation", "2400")
+    clim = await _create_issue_230_fixed_device(hass, "clim3", 1200, False)
+    coordinator = SolarOptimizerCoordinator.get_coordinator()
+    _set_issue_230_power_inputs(hass)
+
+    solution = [
+        {"name": router.name, "requested_power": 1200, "state": True},
+        {"name": clim.name, "requested_power": 1200, "state": True},
+    ]
+    with patch.object(coordinator._algo, "recuit_simule", return_value=(solution, 0, 2400)), patch.object(
+        clim, "activate", new_callable=AsyncMock
+    ) as activate_clim, patch.object(router, "change_requested_power", new_callable=AsyncMock):
+        await coordinator._async_update_data()
+
+    activate_clim.assert_awaited_once()
+
+
+async def test_issue_230_power_increase_does_not_block_a_start(
+    hass: HomeAssistant,
+    init_solar_optimizer_central_config,
+):
+    """Only decreases are treated as releases: an increase keeps starts allowed."""
+    router = await _create_issue_230_active_variable(hass, "increase", "600")
+    clim = await _create_issue_230_fixed_device(hass, "clim2", 1200, False)
+    coordinator = SolarOptimizerCoordinator.get_coordinator()
+    _set_issue_230_power_inputs(hass)
+
+    solution = [
+        {"name": router.name, "requested_power": 720, "state": True},
+        {"name": clim.name, "requested_power": 1200, "state": True},
+    ]
+    with patch.object(coordinator._algo, "recuit_simule", return_value=(solution, 0, 1920)), patch.object(
+        clim, "activate", new_callable=AsyncMock
+    ) as activate_clim, patch.object(router, "change_requested_power", new_callable=AsyncMock):
+        await coordinator._async_update_data()
+
+    activate_clim.assert_awaited_once()
